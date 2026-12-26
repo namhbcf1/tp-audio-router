@@ -1,0 +1,377 @@
+//! Mixes the shared processed microphone and the 3 LANStream profile audio slots
+//! into per-profile stereo 48 kHz float streams and serves them over localhost TCP.
+//!
+//! Wire protocol per profile slot (port = config.port_base + slot), simple binary:
+//!   client -> router: one byte `b'R'` subscribe (we only support pull-style server push)
+//!   server -> client: 4-byte little-endian frame count (u32), then that many stereo
+//!                     f32 LE frames (frame_count * 2 * 4 bytes), ~10 ms per packet.
+//! One client per slot. When no client is connected the mixer still drains the mic
+//! ring and LANStream rings so metering and gate timing remain live.
+//!
+//! The mixer runs on its own thread at a fixed pace (10 ms tick) driven by a
+//! monotonic clock, keeping each profile's stream latency bounded by its TCP socket.
+
+use crate::config::{RouterConfig, SharedDsp};
+use crate::dsp::{peak_to_db, VoiceChain};
+use crate::mic::MicRing;
+use crate::shm::LanAudioSlot;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const TICK_MS: u64 = 10;
+pub const FRAMES_PER_TICK: usize = 480; // 10 ms @ 48 kHz
+
+#[derive(Debug, Clone, Default)]
+pub struct ProfileMeters {
+    pub mic_db: f32,
+    pub lan_db: f32,
+    pub out_db: f32,
+    pub lan_active: bool,
+    pub client_connected: bool,
+    pub frames_sent: u64,
+    pub underruns: u64,
+    /// Frames dropped because the tiktokTP socket stalled (never queues unboundedly).
+    pub dropped_frames: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RouterMeters {
+    pub mic_db: f32,
+    pub mic_gate_open: bool,
+    pub mic_gain_reduction_db: f32,
+    /// RNNoise voice probability 0..1 (khi bật "Chỉ lấy giọng nói").
+    pub mic_vad: f32,
+    pub profiles: [ProfileMeters; 3],
+    pub tick_ms: f32,
+    pub error: Option<String>,
+}
+
+pub struct SharedMeters {
+    pub mic_db_bits: AtomicU32,
+    pub mic_gate_open: AtomicBool,
+    pub mic_gain_reduction_bits: AtomicU32,
+    pub mic_limiter_bits: AtomicU32,
+    pub mic_vad_bits: AtomicU32,
+    pub profiles: [ProfileMeterAtom; 3],
+}
+
+pub struct ProfileMeterAtom {
+    pub mic_db_bits: AtomicU32,
+    pub lan_db_bits: AtomicU32,
+    pub out_db_bits: AtomicU32,
+    pub lan_active: AtomicBool,
+    pub connected: AtomicBool,
+    pub frames: std::sync::atomic::AtomicU64,
+    pub underruns: std::sync::atomic::AtomicU64,
+    pub dropped: std::sync::atomic::AtomicU64,
+}
+
+impl Default for ProfileMeterAtom {
+    fn default() -> Self {
+        Self {
+            mic_db_bits: AtomicU32::new((-90.0f32).to_bits()),
+            lan_db_bits: AtomicU32::new((-90.0f32).to_bits()),
+            out_db_bits: AtomicU32::new((-90.0f32).to_bits()),
+            lan_active: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            frames: std::sync::atomic::AtomicU64::new(0),
+            underruns: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl SharedMeters {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mic_db_bits: AtomicU32::new((-90.0f32).to_bits()),
+            mic_gate_open: AtomicBool::new(false),
+            mic_gain_reduction_bits: AtomicU32::new(0.0f32.to_bits()),
+            mic_limiter_bits: AtomicU32::new(0.0f32.to_bits()),
+            mic_vad_bits: AtomicU32::new(0.0f32.to_bits()),
+            profiles: [ProfileMeterAtom::default(), ProfileMeterAtom::default(), ProfileMeterAtom::default()],
+        })
+    }
+    pub fn snapshot(&self) -> RouterMeters {
+        let f = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
+        RouterMeters {
+            mic_db: f(&self.mic_db_bits),
+            profiles: [0, 1, 2].map(|i| {
+                let p = &self.profiles[i];
+                ProfileMeters {
+                    mic_db: f(&p.mic_db_bits),
+                    lan_db: f(&p.lan_db_bits),
+                    out_db: f(&p.out_db_bits),
+                    lan_active: p.lan_active.load(Ordering::Relaxed),
+                    client_connected: p.connected.load(Ordering::Relaxed),
+                    frames_sent: p.frames.load(Ordering::Relaxed),
+                    underruns: p.underruns.load(Ordering::Relaxed),
+                    dropped_frames: p.dropped.load(Ordering::Relaxed),
+                }
+            }),
+            mic_gate_open: self.mic_gate_open.load(Ordering::Relaxed),
+            mic_gain_reduction_db: f32::from_bits(self.mic_gain_reduction_bits.load(Ordering::Relaxed)),
+            mic_vad: f32::from_bits(self.mic_vad_bits.load(Ordering::Relaxed)),
+            tick_ms: 0.0,
+            error: None,
+        }
+    }
+    fn set_db(a: &AtomicU32, v: f32) {
+        a.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Per-slot TCP sink: keeps at most one connected tiktokTP client and writes packets.
+struct SlotSink {
+    listener: TcpListener,
+    client: Option<TcpStream>,
+    bound_port: u16,
+}
+
+impl SlotSink {
+    fn bind(port: u16) -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("Không bind được cổng PCM {port}: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        Ok(Self { listener, client: None, bound_port })
+    }
+
+    fn poll_accept(&mut self) {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, peer)) => {
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    // Never let one stalled tiktokTP profile block the shared mixer thread:
+                    // a write that cannot drain within 50 ms drops the packet and the client
+                    // reconnects automatically (bounded memory, other profiles unaffected).
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                    // Replace any stale client with the newest subscriber.
+                    self.client = Some(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Returns Ok(true) when the packet was sent, Ok(false) when there is no client, and
+    /// Err(()) when the socket stalled/failed (client dropped; caller counts the loss).
+    fn send(&mut self, samples: &[f32]) -> Result<bool, ()> {
+        let Some(stream) = self.client.as_mut() else { return Ok(false) };
+        let frames = (samples.len() / 2) as u32;
+        let mut packet = Vec::with_capacity(4 + samples.len() * 4);
+        packet.extend_from_slice(&frames.to_le_bytes());
+        for s in samples {
+            packet.extend_from_slice(&s.to_le_bytes());
+        }
+        match stream.write_all(&packet) {
+            Ok(()) => Ok(true),
+            Err(_) => {
+                self.client = None;
+                Err(())
+            }
+        }
+    }
+}
+
+pub struct MixerHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub meters: Arc<SharedMeters>,
+    pub bound_ports: Arc<Mutex<[u16; 3]>>,
+    pub bind_error: Arc<Mutex<Option<String>>>,
+}
+
+impl MixerHandle {
+    pub fn start(
+        config: &RouterConfig,
+        shared_dsp: Arc<SharedDsp>,
+        mic_ring: Arc<MicRing>,
+        slots: [Option<LanAudioSlot>; 3],
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let meters = SharedMeters::new();
+        let bound_ports = Arc::new(Mutex::new([0u16; 3]));
+        let bind_error = Arc::new(Mutex::new(None));
+        let cfg = config.clone();
+        let meters2 = Arc::clone(&meters);
+        let stop2 = Arc::clone(&stop);
+        let ports2 = Arc::clone(&bound_ports);
+        let berr2 = Arc::clone(&bind_error);
+        let thread = std::thread::Builder::new()
+            .name("audio-mixer".into())
+            .spawn(move || mixer_loop(cfg, shared_dsp, mic_ring, slots, meters2, stop2, ports2, berr2))
+            .ok();
+        Self { stop, thread, meters, bound_ports, bind_error }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for MixerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mixer_loop(
+    cfg: RouterConfig,
+    shared_dsp: Arc<SharedDsp>,
+    mic_ring: Arc<MicRing>,
+    mut slots: [Option<LanAudioSlot>; 3],
+    meters: Arc<SharedMeters>,
+    stop: Arc<AtomicBool>,
+    bound_ports: Arc<Mutex<[u16; 3]>>,
+    bind_error: Arc<Mutex<Option<String>>>,
+) {
+    let mut sinks: Vec<Option<SlotSink>> = Vec::new();
+    for i in 0..3 {
+        let port = cfg.port_base.saturating_add((i + 1) as u16);
+        match SlotSink::bind(port) {
+            Ok(s) => {
+                if let Ok(mut g) = bound_ports.lock() {
+                    g[i] = s.bound_port;
+                }
+                sinks.push(Some(s));
+            }
+            Err(e) => {
+                sinks.push(None);
+                if let Ok(mut g) = bind_error.lock() {
+                    *g = Some(e);
+                }
+            }
+        }
+    }
+
+    let mut chain = VoiceChain::new(shared_dsp.params());
+
+    let mut mic_buf = vec![0.0f32; FRAMES_PER_TICK * 2];
+    let mut lan_buf = vec![0.0f32; FRAMES_PER_TICK * 2];
+    let mut out_buf = vec![0.0f32; FRAMES_PER_TICK * 2];
+    let mut next_tick = Instant::now();
+    let mut tick_count: u64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        // Read mic ring into mic_buf (raw, pre-DSP snapshot for separate metering).
+        let _mic_ok = mic_ring.read(&mut mic_buf);
+        // Apply the broadcast voice chain (HPF -> keyboard guard -> gate -> Warm/Bright
+        // EQ -> gain -> compressor -> limiter) in place.
+        let tel = chain.process_stereo(&mut mic_buf, shared_dsp.params());
+        meters.mic_gate_open.store(tel.gate_open, Ordering::Relaxed);
+        meters
+            .mic_gain_reduction_bits
+            .store(tel.gain_reduction_db.to_bits(), Ordering::Relaxed);
+        meters.mic_limiter_bits.store(tel.limiter_db.to_bits(), Ordering::Relaxed);
+        meters.mic_vad_bits.store(tel.vad.to_bits(), Ordering::Relaxed);
+        let mic_peak = buf_peak(&mic_buf);
+        let mic_db = peak_to_db(mic_peak);
+        SharedMeters::set_db(&meters.mic_db_bits, mic_db);
+
+        for i in 0..3 {
+            // Drain this slot's LANStream audio.
+            let lan_peak;
+            let lan_active;
+            if let Some(ref mut slot) = slots[i] {
+                if tick_count % 25 == 0 {
+                    slot.pin_mute();
+                }
+                lan_active = slot.read(&mut lan_buf);
+                lan_peak = buf_peak(&lan_buf);
+            } else {
+                lan_buf.fill(0.0);
+                lan_active = false;
+                lan_peak = 0.0;
+            }
+
+            let pl = &meters.profiles[i];
+            if let Some(ref mut sink) = sinks[i] {
+                sink.poll_accept();
+            }
+            let connected = sinks[i].as_ref().map(|s| s.client.is_some()).unwrap_or(false);
+            let mic_on = shared_dsp.mic_share(i);
+            let lan_on = shared_dsp.lan_include(i);
+            let profile_gain = shared_dsp.profile_gain(i);
+            SharedMeters::set_db(&pl.mic_db_bits, if mic_on { mic_db } else { -90.0 });
+            SharedMeters::set_db(&pl.lan_db_bits, peak_to_db(lan_peak));
+            pl.lan_active.store(lan_active, Ordering::Relaxed);
+            pl.connected.store(connected, Ordering::Relaxed);
+
+            // If nobody subscribed, still advance the slot counters/meters and skip encoding.
+            if !connected {
+                let mic_gain = if mic_on { 1.0 } else { 0.0 };
+                let lan_gain = if lan_on { profile_gain } else { 0.0 };
+                for k in 0..out_buf.len() {
+                    let v = mic_buf[k] * mic_gain + lan_buf[k] * lan_gain;
+                    out_buf[k] = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+                }
+                let out_peak = buf_peak(&out_buf);
+                SharedMeters::set_db(&pl.out_db_bits, peak_to_db(out_peak));
+                continue;
+            }
+
+            // Build the mixed buffer for this profile.
+            let mic_gain = if mic_on { 1.0 } else { 0.0 };
+            let lan_gain = if lan_on { profile_gain } else { 0.0 };
+            for k in 0..out_buf.len() {
+                let v = mic_buf[k] * mic_gain + lan_buf[k] * lan_gain;
+                out_buf[k] = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+            }
+            let out_peak = buf_peak(&out_buf);
+            SharedMeters::set_db(&pl.out_db_bits, peak_to_db(out_peak));
+            if let Some(ref mut sink) = sinks[i] {
+                match sink.send(&out_buf) {
+                    Ok(true) => {
+                        pl.frames.fetch_add(FRAMES_PER_TICK as u64, Ordering::Relaxed);
+                    }
+                    Ok(false) => {}
+                    Err(()) => {
+                        // Socket stalled past the 50 ms deadline: packet dropped, TCP buffer
+                        // discarded, bridge reconnects. Fixed-size buffers mean nothing accumulates.
+                        pl.dropped.fetch_add(FRAMES_PER_TICK as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        tick_count += 1;
+        // Pace to fixed 10 ms ticks.
+        next_tick += Duration::from_millis(TICK_MS);
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > Duration::from_millis(200) {
+            // Fell far behind (e.g. debugger pause): resync schedule.
+            next_tick = now;
+        }
+    }
+    // Leave vcam pins unmuted on exit so LANStream capture audio resumes if the router stops.
+    for slot in slots.iter_mut().flatten() {
+        slot.pin_unmute();
+    }
+    let _ = tick_count;
+}
+
+#[inline]
+fn buf_peak(buf: &[f32]) -> f32 {
+    let mut p = 0.0f32;
+    for &s in buf {
+        let a = s.abs();
+        if a > p {
+            p = a;
+        }
+    }
+    p
+}

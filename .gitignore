@@ -1,0 +1,29 @@
+# Rust build output
+/target/
+/target2/
+
+# Local artifacts — the portable exe is published via GitHub Releases
+/dist/
+*.pdb
+
+# Logs & temp files
+*.log
+*.tmp
+*.part
+
+# Local-only build helpers for this PC (machine-specific paths / junctions)
+/tools/gpui-env.ps1
+/tools/WinSdkCxx/
+/tools/WinSdkLinks/
+/tools/WinSdkBuildTools/
+/tools/WinSdkLibs/
+/tools/gh/
+
+# Backups / old binaries
+*.bak
+*.old
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
