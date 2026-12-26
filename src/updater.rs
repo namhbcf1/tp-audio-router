@@ -717,7 +717,10 @@ try {
         Write-UpdateLog "replaced $target successfully"
         try { Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue } catch { }
         try { Remove-Item -LiteralPath ($pending + '.part') -Force -ErrorAction SilentlyContinue } catch { }
-        try { Remove-Item -LiteralPath ($target + '.old') -Force -ErrorAction SilentlyContinue } catch { }
+        # Antivirus/indexer can briefly hold the renamed old image; retry cleanup instead of leaving .old behind.
+        for ($j = 0; $j -lt 30 -and (Test-Path -LiteralPath ($target + '.old')); $j++) {
+            try { Remove-Item -LiteralPath ($target + '.old') -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 150 }
+        }
         Start-Target
     } else {
         Write-UpdateLog "FAILED: could not replace $target"
@@ -1755,7 +1758,12 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), new_bytes, "target must contain the new binary");
         assert!(!pending.exists(), "pending.exe must be removed after install");
         assert!(!root.join("pending.part").exists());
-        assert!(!root.join("tp-audio-router.exe.old").exists());
+        let old_path = root.join("tp-audio-router.exe.old");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while old_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!old_path.exists(), "old executable must be cleaned up after replacement");
         let log_text = fs::read_to_string(&log).unwrap_or_default();
         assert!(log_text.contains("replaced"), "log should mention success: {log_text}");
 
