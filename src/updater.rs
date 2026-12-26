@@ -657,6 +657,20 @@ function Write-UpdateLog([string]$message) {
     } catch { }
 }
 
+# Use .NET SHA-256 directly: Get-FileHash lives in a PowerShell module that may not autoload when the
+# app is launched from a trimmed/pwsh-7 environment with an inherited PSModulePath.
+function Get-Sha256Hex([string]$path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($path)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Start-Target {
     if ($relaunch -and (Test-Path -LiteralPath $target)) {
         try {
@@ -686,7 +700,7 @@ try {
         try {
             if (-not (Test-Path -LiteralPath $pending)) { throw "pending update file is missing" }
             Copy-Item -LiteralPath $pending -Destination $target -Force -ErrorAction Stop
-            $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actual = Get-Sha256Hex $target
             if ($actual -eq $expectedSha) { $replaced = $true } else { Start-Sleep -Milliseconds 250 }
         } catch {
             Start-Sleep -Milliseconds 250
@@ -700,7 +714,7 @@ try {
             if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
             if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop }
             Move-Item -LiteralPath $pending -Destination $target -Force -ErrorAction Stop
-            $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actual = Get-Sha256Hex $target
             if ($actual -eq $expectedSha) {
                 $replaced = $true
                 Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
