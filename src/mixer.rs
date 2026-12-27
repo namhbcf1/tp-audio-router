@@ -5,8 +5,11 @@
 //!   client -> router: one byte `b'R'` subscribe (we only support pull-style server push)
 //!   server -> client: 4-byte little-endian frame count (u32), then that many stereo
 //!                     f32 LE frames (frame_count * 2 * 4 bytes), ~10 ms per packet.
-//! One client per slot. When no client is connected the mixer still drains the mic
-//! ring and LANStream rings so metering and gate timing remain live.
+//! Multiple localhost clients may subscribe to the same slot at once:
+//! tiktokTP's bridge and the Discord voice sender (inside tiktokTP) both read
+//! the same PCM. A client that stalls is dropped on its own; the others keep
+//! receiving every packet. When no client is connected the mixer still drains
+//! the mic ring and LANStream rings so metering and gate timing remain live.
 //!
 //! The mixer runs on its own thread at a fixed pace (10 ms tick) driven by a
 //! monotonic clock, keeping each profile's stream latency bounded by its TCP socket.
@@ -124,12 +127,15 @@ impl SharedMeters {
     }
 }
 
-/// Per-slot TCP sink: keeps at most one connected tiktokTP client and writes packets.
+/// Per-slot TCP sink: broadcasts packets to every connected localhost client
+/// (tiktokTP bridge, Discord voice sender, diagnostic taps...).
 struct SlotSink {
     listener: TcpListener,
-    client: Option<TcpStream>,
+    clients: Vec<TcpStream>,
     bound_port: u16,
 }
+
+const MAX_CLIENTS_PER_SLOT: usize = 8;
 
 impl SlotSink {
     fn bind(port: u16) -> Result<Self, String> {
@@ -137,7 +143,7 @@ impl SlotSink {
             .map_err(|e| format!("Không bind được cổng PCM {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        Ok(Self { listener, client: None, bound_port })
+        Ok(Self { listener, clients: Vec::new(), bound_port })
     }
 
     fn poll_accept(&mut self) {
@@ -152,8 +158,12 @@ impl SlotSink {
                     // a write that cannot drain within 50 ms drops the packet and the client
                     // reconnects automatically (bounded memory, other profiles unaffected).
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-                    // Replace any stale client with the newest subscriber.
-                    self.client = Some(stream);
+                    // Keep every subscriber, but bound the fan-out so a runaway local
+                    // process cannot grow the list without limit.
+                    if self.clients.len() >= MAX_CLIENTS_PER_SLOT {
+                        self.clients.remove(0);
+                    }
+                    self.clients.push(stream);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
@@ -161,23 +171,37 @@ impl SlotSink {
         }
     }
 
-    /// Returns Ok(true) when the packet was sent, Ok(false) when there is no client, and
-    /// Err(()) when the socket stalled/failed (client dropped; caller counts the loss).
-    fn send(&mut self, samples: &[f32]) -> Result<bool, ()> {
-        let Some(stream) = self.client.as_mut() else { return Ok(false) };
+    fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
+    /// Sends the packet to every subscriber. Returns `(sent_any, failed_clients)`.
+    /// A client whose socket stalls or fails is removed; the remaining clients
+    /// still get the packet, and the caller counts the loss for the dropped ones.
+    fn send(&mut self, samples: &[f32]) -> (bool, usize) {
+        if self.clients.is_empty() {
+            return (false, 0);
+        }
         let frames = (samples.len() / 2) as u32;
         let mut packet = Vec::with_capacity(4 + samples.len() * 4);
         packet.extend_from_slice(&frames.to_le_bytes());
         for s in samples {
             packet.extend_from_slice(&s.to_le_bytes());
         }
-        match stream.write_all(&packet) {
-            Ok(()) => Ok(true),
-            Err(_) => {
-                self.client = None;
-                Err(())
+        let mut kept = Vec::with_capacity(self.clients.len());
+        let mut sent_any = false;
+        let mut failed = 0usize;
+        for mut stream in self.clients.drain(..) {
+            match stream.write_all(&packet) {
+                Ok(()) => {
+                    sent_any = true;
+                    kept.push(stream);
+                }
+                Err(_) => failed += 1,
             }
         }
+        self.clients = kept;
+        (sent_any, failed)
     }
 }
 
@@ -300,7 +324,7 @@ fn mixer_loop(
             if let Some(ref mut sink) = sinks[i] {
                 sink.poll_accept();
             }
-            let connected = sinks[i].as_ref().map(|s| s.client.is_some()).unwrap_or(false);
+            let connected = sinks[i].as_ref().map(|s| s.has_clients()).unwrap_or(false);
             let mic_on = shared_dsp.mic_share(i);
             let lan_on = shared_dsp.lan_include(i);
             let profile_gain = shared_dsp.profile_gain(i);
@@ -332,16 +356,16 @@ fn mixer_loop(
             let out_peak = buf_peak(&out_buf);
             SharedMeters::set_db(&pl.out_db_bits, peak_to_db(out_peak));
             if let Some(ref mut sink) = sinks[i] {
-                match sink.send(&out_buf) {
-                    Ok(true) => {
-                        pl.frames.fetch_add(FRAMES_PER_TICK as u64, Ordering::Relaxed);
-                    }
-                    Ok(false) => {}
-                    Err(()) => {
-                        // Socket stalled past the 50 ms deadline: packet dropped, TCP buffer
-                        // discarded, bridge reconnects. Fixed-size buffers mean nothing accumulates.
-                        pl.dropped.fetch_add(FRAMES_PER_TICK as u64, Ordering::Relaxed);
-                    }
+                let (sent_any, failed) = sink.send(&out_buf);
+                if sent_any {
+                    pl.frames.fetch_add(FRAMES_PER_TICK as u64, Ordering::Relaxed);
+                }
+                if failed > 0 {
+                    // Socket stalled past the 50 ms deadline: that client's packet is dropped
+                    // and the socket discarded; the bridge reconnects automatically. Fixed-size
+                    // buffers mean nothing accumulates.
+                    pl.dropped
+                        .fetch_add((FRAMES_PER_TICK * failed) as u64, Ordering::Relaxed);
                 }
             }
         }
@@ -374,4 +398,70 @@ fn buf_peak(buf: &[f32]) -> f32 {
         }
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn read_packet(stream: &mut TcpStream) -> Vec<f32> {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let frames = u32::from_le_bytes(len) as usize;
+        let mut raw = vec![0u8; frames * 8];
+        stream.read_exact(&mut raw).unwrap();
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn accept_until(sink: &mut SlotSink, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.clients.len() < expected && Instant::now() < deadline {
+            sink.poll_accept();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sink.clients.len(), expected, "expected {expected} subscribers");
+    }
+
+    #[test]
+    fn every_subscriber_receives_the_same_pcm_packet() {
+        let mut sink = SlotSink::bind(0).expect("bind ephemeral port");
+        let addr = ("127.0.0.1", sink.bound_port);
+        let mut a = TcpStream::connect(addr).unwrap();
+        let mut b = TcpStream::connect(addr).unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        accept_until(&mut sink, 2);
+        assert!(sink.has_clients());
+
+        let samples: Vec<f32> = (0..960).map(|i| (i as f32 / 960.0) * 0.5 - 0.25).collect();
+        let (sent, failed) = sink.send(&samples);
+        assert!(sent);
+        assert_eq!(failed, 0);
+        assert_eq!(read_packet(&mut a), samples);
+        assert_eq!(read_packet(&mut b), samples);
+
+        // A third subscriber can join while the first two stay connected.
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        accept_until(&mut sink, 3);
+        let (sent, failed) = sink.send(&samples);
+        assert!(sent && failed == 0);
+        assert_eq!(read_packet(&mut a), samples);
+        assert_eq!(read_packet(&mut b), samples);
+        assert_eq!(read_packet(&mut c), samples);
+    }
+
+    #[test]
+    fn with_no_subscribers_send_is_a_noop() {
+        let mut sink = SlotSink::bind(0).expect("bind ephemeral port");
+        let (sent, failed) = sink.send(&[0.0f32; 960]);
+        assert!(!sent);
+        assert_eq!(failed, 0);
+        assert!(!sink.has_clients());
+    }
 }
