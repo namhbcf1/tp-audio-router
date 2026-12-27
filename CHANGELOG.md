@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.0 — 2026-12-27
+
+- **Nút "Báo lỗi"** trên header (cụm `[Chưa lưu] [Báo lỗi] [Khởi động lại] [Lưu]`, id `btn-report-error`): gửi nền lên worker Cloudflare dùng chung `https://lanstream-logs.bangachieu2.workers.dev/api/ingest` (role `tp-audio-router`, app_version, host, status + events), footer hiện `Đang gửi báo lỗi...` / `Đã gửi báo lỗi lên Cloudflare (HTTP 200).` / `Gửi báo lỗi thất bại: <lý do>`.
+- Payload gồm trạng thái lỗi hiện tại (bind/receiver/mic/status_msg), cấu hình âm thanh, phiên bản Windows; event `ReportButton` (ERROR kèm lỗi đầu tiên theo thứ tự bind → receiver → mic, hoặc INFO nếu không có lỗi) + `BindError`/`ReceiverError`/`MicError`/`StatusMessage`. Không có token/bí mật. Giới hạn 256 KiB.
+- Module mới `src/error_report.rs` (payload builder + WinHTTP POST + 14 unit test, 1 test live `#[ignore]` đã chạy thật: POST 886 byte → HTTP 200 `{"ok":true,...,"inserted":1}`). `cargo test --lib`: 27 pass, 0 fail, 2 ignored. Đã test click thật trong app: footer chuyển xanh "Đã gửi báo lỗi lên Cloudflare (HTTP 200).".
+
 ## v1.0.0 — 2026-12-27
 
 Bản phát hành công khai đầu tiên của TP Audio Router: tách thành repo riêng (`namhbcf1/tp-audio-router`), có CI phát hành và tự động cập nhật trong ứng dụng.

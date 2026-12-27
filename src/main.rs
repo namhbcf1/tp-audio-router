@@ -6,6 +6,7 @@
 #![allow(non_snake_case)]
 mod config;
 mod dsp;
+mod error_report;
 mod mic;
 mod mixer;
 mod native;
@@ -118,6 +119,23 @@ enum UpdateMsg {
     Failed(String),
 }
 
+/// Trạng thái nút "Báo lỗi" hiển thị ở footer.
+#[derive(Clone, Debug, PartialEq)]
+enum ReportUi {
+    Idle,
+    Sending,
+    Sent { http_status: u16 },
+    Failed { message: String },
+}
+
+/// Tin nhắn từ luồng nền gửi báo lỗi về UI.
+enum ReportMsg {
+    Done(Result<u16, String>),
+}
+
+/// Thời gian giữ dòng kết quả gửi báo lỗi ở footer trước khi trả về trạng thái thường.
+const REPORT_RESULT_VISIBLE: Duration = Duration::from_secs(20);
+
 struct RouterView {
     cfg: RouterConfig,
     shared_dsp: Arc<SharedDsp>,
@@ -136,6 +154,10 @@ struct RouterView {
     update_ui: UpdateUi,
     update_notice_until: Option<Instant>,
     update_install_exit: Option<Instant>,
+    report_tx: mpsc::Sender<ReportMsg>,
+    report_rx: mpsc::Receiver<ReportMsg>,
+    report_ui: ReportUi,
+    report_result_until: Option<Instant>,
 }
 
 impl RouterView {
@@ -143,6 +165,7 @@ impl RouterView {
         let inputs = list_input_devices();
         let shared_dsp = Arc::new(SharedDsp::from_config(&cfg));
         let (update_tx, update_rx) = mpsc::channel();
+        let (report_tx, report_rx) = mpsc::channel();
         let mut this = Self {
             cfg,
             shared_dsp,
@@ -161,6 +184,10 @@ impl RouterView {
             update_ui: UpdateUi::Idle,
             update_notice_until: None,
             update_install_exit: None,
+            report_tx,
+            report_rx,
+            report_ui: ReportUi::Idle,
+            report_result_until: None,
         };
         this.start_engine();
 
@@ -235,6 +262,7 @@ impl RouterView {
             }
         }
         self.poll_update();
+        self.poll_report();
     }
 
     fn apply_dsp(&mut self) {
@@ -398,12 +426,94 @@ impl RouterView {
         }
     }
 
+    // ---------- Báo lỗi (gửi snapshot chẩn đoán lên Cloudflare ở luồng nền) ----------
+    /// Chụp trạng thái hiện tại của router cho một báo cáo. Đọc `bind_error` trực tiếp từ
+    /// mixer (phòng khi luồng mixer vừa bind lỗi mà UI chưa kịp refresh) và đọc trạng thái
+    /// mic mới nhất.
+    fn report_input(&self) -> error_report::ReportInput {
+        let live_bind_error = self
+            .mixer
+            .as_ref()
+            .and_then(|m| m.bind_error.lock().ok().and_then(|guard| guard.clone()));
+        let bind_error = live_bind_error.or_else(|| self.bind_error.clone());
+        let mic = self.mic.as_ref().and_then(|m| {
+            m.status.lock().ok().map(|st| error_report::MicSnapshot {
+                running: st.running,
+                device_name: st.device_name.clone(),
+                format_desc: st.format_desc.clone(),
+                error: st.error.clone(),
+            })
+        });
+        error_report::ReportInput {
+            running: self.mixer.is_some() && bind_error.is_none(),
+            bind_error,
+            snapshot_error: self.snapshot.error.clone(),
+            mic,
+            status_msg: self.status_msg.clone(),
+            bound_ports: self.bound_ports,
+            cfg: self.cfg.clone(),
+            os_version: error_report::os_version(),
+        }
+    }
+
+    fn report_error(&mut self, cx: &mut Context<Self>) {
+        // Đang gửi thì bỏ qua cú bấm lặp để không tạo yêu cầu trùng.
+        if matches!(self.report_ui, ReportUi::Sending) {
+            return;
+        }
+        let input = self.report_input();
+        let tx = self.report_tx.clone();
+        self.report_ui = ReportUi::Sending;
+        self.report_result_until = None;
+        let spawned = std::thread::Builder::new()
+            .name("error-report".into())
+            .spawn(move || {
+                let result = error_report::submit_report(&input);
+                let _ = tx.send(ReportMsg::Done(result));
+            });
+        if let Err(e) = spawned {
+            self.report_ui = ReportUi::Failed {
+                message: error_report::failure_message(&format!("không tạo được luồng gửi ({e})")),
+            };
+            self.report_result_until = Some(Instant::now() + REPORT_RESULT_VISIBLE);
+        }
+        cx.notify();
+    }
+
+    /// Đọc kết quả gửi báo lỗi; được gọi từ vòng refresh 100 ms có sẵn nên kết quả hiện
+    /// ra ngay khi luồng nền gửi xong (không cần gọi `cx.notify` từ luồng khác).
+    fn poll_report(&mut self) {
+        while let Ok(msg) = self.report_rx.try_recv() {
+            match msg {
+                ReportMsg::Done(Ok(http_status)) => {
+                    self.report_ui = ReportUi::Sent { http_status };
+                    self.report_result_until = Some(Instant::now() + REPORT_RESULT_VISIBLE);
+                }
+                ReportMsg::Done(Err(reason)) => {
+                    self.report_ui = ReportUi::Failed {
+                        message: error_report::failure_message(&reason),
+                    };
+                    self.report_result_until = Some(Instant::now() + REPORT_RESULT_VISIBLE);
+                }
+            }
+        }
+        if let Some(until) = self.report_result_until {
+            if Instant::now() >= until {
+                if matches!(self.report_ui, ReportUi::Sent { .. } | ReportUi::Failed { .. }) {
+                    self.report_ui = ReportUi::Idle;
+                }
+                self.report_result_until = None;
+            }
+        }
+    }
+
     // ---------- Header ----------
     fn render_header(&mut self, cx: &mut Context<Self>) -> Div {
         let has_error = self.bind_error.is_some()
             || self.snapshot.error.is_some()
             || self.mic.as_ref().map(|m| m.status.lock().map(|s| s.error.is_some()).unwrap_or(false)).unwrap_or(false);
         let running = self.mixer.is_some() && self.bind_error.is_none();
+        let report_sending = matches!(self.report_ui, ReportUi::Sending);
         let (state_color, state_text) = if has_error {
             (c_bad(), "Có lỗi")
         } else if running {
@@ -470,6 +580,23 @@ impl RouterView {
                     .when(self.cfg_dirty, |el| {
                         el.child(dot(c_warn())).child(div().text_xs().text_color(c_warn()).child("Chưa lưu"))
                     })
+                    .child(
+                        div()
+                            .id("btn-report-error")
+                            .px_4()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(c_panel2())
+                            .border_1()
+                            .border_color(c_border())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c_panel3()))
+                            .when(report_sending, |el| el.opacity(0.55))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.report_error(cx);
+                            }))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_fg()).child("Báo lỗi")),
+                    )
                     .child(
                         div()
                             .id("btn-restart")
@@ -1116,7 +1243,19 @@ impl RouterView {
         } else {
             None
         };
-        let (color, text) = if let Some(e) = err {
+        // Kết quả gửi báo lỗi (đang gửi / thành công / thất bại) được ưu tiên hiển thị
+        // ở dòng trạng thái bên trái footer.
+        let report_line: Option<(Rgba, String)> = match &self.report_ui {
+            ReportUi::Idle => None,
+            ReportUi::Sending => Some((c_dim(), error_report::SENDING_MESSAGE.to_owned())),
+            ReportUi::Sent { http_status } => {
+                Some((c_ok(), error_report::success_message(*http_status)))
+            }
+            ReportUi::Failed { message } => Some((c_bad(), message.clone())),
+        };
+        let (color, text) = if let Some((report_color, report_text)) = report_line {
+            (report_color, report_text)
+        } else if let Some(e) = err {
             (c_bad(), e)
         } else if let Some(e) = slot_err {
             (c_warn(), e.replace('\n', " · "))
@@ -1217,7 +1356,7 @@ impl RouterView {
             .border_t_1()
             .border_color(c_border())
             .bg(c_bg())
-            .child(div().text_xs().text_color(color).child(if text.is_empty() { "Sẵn sàng".to_owned() } else { short(&text, 100) }))
+            .child(div().text_xs().text_color(color).child(if text.is_empty() { "Sẵn sàng".to_owned() } else { short(&text, 120) }))
             .child(
                 div()
                     .flex()
