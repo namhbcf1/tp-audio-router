@@ -28,8 +28,10 @@ pub struct RouterConfig {
     pub voice_only: bool,
     /// Ngưỡng xác suất giọng nói RNNoise (0.05..0.9).
     pub vad_threshold: f32,
-    /// Per-profile mixed output level (linear 0..2); index = slot-1.
+    /// Per-profile LANStream audio volume (linear 0..2); index = slot-1.
     pub profile_gain: [f32; PROFILE_COUNT],
+    /// Per-profile microphone volume (linear 0..2) mixed into that profile; index = slot-1.
+    pub profile_mic_gain: [f32; PROFILE_COUNT],
     /// If true, mic is included in every profile (shared mic).
     pub mic_share: [bool; PROFILE_COUNT],
     /// If true, LANStream audio of the matching slot is included in that profile.
@@ -53,6 +55,7 @@ impl Default for RouterConfig {
             voice_only: true,
             vad_threshold: 0.35,
             profile_gain: [1.0, 1.0, 1.0],
+            profile_mic_gain: [1.0, 1.0, 1.0],
             mic_share: [true, true, true],
             lan_include: [true, true, true],
             port_base: DEFAULT_PORT_BASE,
@@ -117,6 +120,7 @@ pub struct SharedDsp {
     pub vad_threshold_bits: std::sync::atomic::AtomicU32,
     /// Per-profile mixer settings, updated live from the GPUI without restarting audio.
     pub profile_gain_bits: [std::sync::atomic::AtomicU32; PROFILE_COUNT],
+    pub profile_mic_gain_bits: [std::sync::atomic::AtomicU32; PROFILE_COUNT],
     pub mic_share: [std::sync::atomic::AtomicBool; PROFILE_COUNT],
     pub lan_include: [std::sync::atomic::AtomicBool; PROFILE_COUNT],
 }
@@ -136,6 +140,11 @@ impl SharedDsp {
                 AtomicU32::new(cfg.profile_gain[0].to_bits()),
                 AtomicU32::new(cfg.profile_gain[1].to_bits()),
                 AtomicU32::new(cfg.profile_gain[2].to_bits()),
+            ],
+            profile_mic_gain_bits: [
+                AtomicU32::new(cfg.profile_mic_gain[0].to_bits()),
+                AtomicU32::new(cfg.profile_mic_gain[1].to_bits()),
+                AtomicU32::new(cfg.profile_mic_gain[2].to_bits()),
             ],
             mic_share: [
                 AtomicBool::new(cfg.mic_share[0]),
@@ -161,6 +170,7 @@ impl SharedDsp {
         self.vad_threshold_bits.store(cfg.vad_threshold.to_bits(), Ordering::Relaxed);
         for i in 0..PROFILE_COUNT {
             self.profile_gain_bits[i].store(cfg.profile_gain[i].to_bits(), Ordering::Relaxed);
+            self.profile_mic_gain_bits[i].store(cfg.profile_mic_gain[i].to_bits(), Ordering::Relaxed);
             self.mic_share[i].store(cfg.mic_share[i], Ordering::Relaxed);
             self.lan_include[i].store(cfg.lan_include[i], Ordering::Relaxed);
         }
@@ -169,6 +179,11 @@ impl SharedDsp {
     pub fn profile_gain(&self, slot: usize) -> f32 {
         use std::sync::atomic::Ordering;
         f32::from_bits(self.profile_gain_bits[slot].load(Ordering::Relaxed)).clamp(0.0, 2.0)
+    }
+
+    pub fn profile_mic_gain(&self, slot: usize) -> f32 {
+        use std::sync::atomic::Ordering;
+        f32::from_bits(self.profile_mic_gain_bits[slot].load(Ordering::Relaxed)).clamp(0.0, 2.0)
     }
 
     pub fn mic_share(&self, slot: usize) -> bool {
@@ -203,22 +218,26 @@ mod tests {
     fn live_profile_settings_follow_config() {
         let mut cfg = RouterConfig::default();
         cfg.profile_gain = [0.75, 1.25, 2.0];
+        cfg.profile_mic_gain = [1.2, 0.8, 1.5];
         cfg.mic_share = [false, true, false];
         cfg.lan_include = [true, false, true];
 
         let shared = SharedDsp::from_config(&cfg);
         assert_eq!(shared.profile_gain(0), 0.75);
+        assert_eq!(shared.profile_mic_gain(0), 1.2);
         assert!(!shared.mic_share(0));
         assert!(shared.lan_include(0));
         assert!(!shared.lan_include(1));
 
         // Live change from the UI applies immediately without restarting audio.
         cfg.profile_gain[1] = 0.5;
+        cfg.profile_mic_gain[1] = 0.6;
         cfg.mic_share[2] = true;
         cfg.lan_include[1] = true;
         shared.apply_config(&cfg);
 
         assert_eq!(shared.profile_gain(1), 0.5);
+        assert_eq!(shared.profile_mic_gain(1), 0.6);
         assert!(shared.mic_share(2));
         assert!(shared.lan_include(1));
     }

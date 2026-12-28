@@ -117,6 +117,7 @@ pub struct ConfigSummary {
     pub voice_only: bool,
     pub vad_threshold: f32,
     pub profile_gain: [f32; PROFILE_COUNT],
+    pub profile_mic_gain: [f32; PROFILE_COUNT],
     pub mic_share: [bool; PROFILE_COUNT],
     pub lan_include: [bool; PROFILE_COUNT],
 }
@@ -134,6 +135,7 @@ impl ConfigSummary {
             voice_only: cfg.voice_only,
             vad_threshold: cfg.vad_threshold,
             profile_gain: cfg.profile_gain,
+            profile_mic_gain: cfg.profile_mic_gain,
             mic_share: cfg.mic_share,
             lan_include: cfg.lan_include,
         }

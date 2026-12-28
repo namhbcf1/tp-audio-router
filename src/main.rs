@@ -1011,7 +1011,7 @@ impl RouterView {
                                     this.apply_dsp();
                                     cx.notify();
                                 })),
-                            ),
+                            )
                     )
                     .child(
                         div()
@@ -1047,7 +1047,8 @@ impl RouterView {
             let port = if self.bound_ports[i] != 0 { self.bound_ports[i] } else { self.cfg.port_base.saturating_add((i + 1) as u16) };
             let mic_on = self.cfg.mic_share[i];
             let lan_on = self.cfg.lan_include[i];
-            let gain = self.cfg.profile_gain[i];
+            let mic_vol = self.cfg.profile_mic_gain[i];
+            let lan_vol = self.cfg.profile_gain[i];
 
             let mic_chip = div()
                 .id(format!("pmic-{i}"))
@@ -1179,29 +1180,51 @@ impl RouterView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .child(div().flex().flex_row().items_center().gap_2().child(mic_chip).child(lan_chip))
+                            .gap_2()
+                            .child(mic_chip)
+                            .child(div().flex_1())
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        gain_step(format!("pgain-minus-{i}"), "−").on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cfg.profile_gain[i] = (this.cfg.profile_gain[i] - 0.05).clamp(0.0, 2.0);
-                                            this.apply_dsp();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(div().w(px(38.0)).flex().justify_center().child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c_fg()).child(format!("{gain:.2}"))))
-                                    .child(
-                                        gain_step(format!("pgain-plus-{i}"), "+").on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cfg.profile_gain[i] = (this.cfg.profile_gain[i] + 0.05).clamp(0.0, 2.0);
-                                            this.apply_dsp();
-                                            cx.notify();
-                                        })),
-                                    ),
+                                gain_step(format!("pmicvol-minus-{i}"), "−").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg.profile_mic_gain[i] =
+                                        (this.cfg.profile_mic_gain[i] - 0.10).clamp(0.0, 2.0);
+                                    this.apply_dsp();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(div().w(px(46.0)).flex().justify_center().child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c_fg()).child(format!("{:.0}%", mic_vol * 100.0))))
+                            .child(
+                                gain_step(format!("pmicvol-plus-{i}"), "+").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg.profile_mic_gain[i] =
+                                        (this.cfg.profile_mic_gain[i] + 0.10).clamp(0.0, 2.0);
+                                    this.apply_dsp();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(lan_chip)
+                            .child(div().flex_1())
+                            .child(
+                                gain_step(format!("planvol-minus-{i}"), "−").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg.profile_gain[i] =
+                                        (this.cfg.profile_gain[i] - 0.10).clamp(0.0, 2.0);
+                                    this.apply_dsp();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(div().w(px(46.0)).flex().justify_center().child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c_fg()).child(format!("{:.0}%", lan_vol * 100.0))))
+                            .child(
+                                gain_step(format!("planvol-plus-{i}"), "+").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg.profile_gain[i] =
+                                        (this.cfg.profile_gain[i] + 0.10).clamp(0.0, 2.0);
+                                    this.apply_dsp();
+                                    cx.notify();
+                                })),
                             ),
                     ),
             );

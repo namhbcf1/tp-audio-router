@@ -328,6 +328,7 @@ fn mixer_loop(
             let mic_on = shared_dsp.mic_share(i);
             let lan_on = shared_dsp.lan_include(i);
             let profile_gain = shared_dsp.profile_gain(i);
+            let profile_mic_gain = shared_dsp.profile_mic_gain(i);
             SharedMeters::set_db(&pl.mic_db_bits, if mic_on { mic_db } else { -90.0 });
             SharedMeters::set_db(&pl.lan_db_bits, peak_to_db(lan_peak));
             pl.lan_active.store(lan_active, Ordering::Relaxed);
@@ -335,7 +336,7 @@ fn mixer_loop(
 
             // If nobody subscribed, still advance the slot counters/meters and skip encoding.
             if !connected {
-                let mic_gain = if mic_on { 1.0 } else { 0.0 };
+                let mic_gain = if mic_on { profile_mic_gain } else { 0.0 };
                 let lan_gain = if lan_on { profile_gain } else { 0.0 };
                 for k in 0..out_buf.len() {
                     let v = mic_buf[k] * mic_gain + lan_buf[k] * lan_gain;
@@ -347,7 +348,7 @@ fn mixer_loop(
             }
 
             // Build the mixed buffer for this profile.
-            let mic_gain = if mic_on { 1.0 } else { 0.0 };
+            let mic_gain = if mic_on { profile_mic_gain } else { 0.0 };
             let lan_gain = if lan_on { profile_gain } else { 0.0 };
             for k in 0..out_buf.len() {
                 let v = mic_buf[k] * mic_gain + lan_buf[k] * lan_gain;

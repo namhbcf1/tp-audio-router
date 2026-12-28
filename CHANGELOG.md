@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.0 — 2026-12-28
+
+- **Chỉnh âm lượng Mic và LAN riêng cho từng phiên P1/P2/P3:** thay một ô gain chung bằng 2 dòng điều khiển rõ ràng: hàng **Mic** (chip bật/tắt Mic + nút − / % / +) và hàng **LAN** (chip bật/tắt LAN + nút − / % / +). Mỗi bước 10%, dải 0–200%, áp dụng trực tiếp vào mixer ngay khi bấm, lưu vào `config.json` khi bấm **Lưu**.
+- `RouterConfig` thêm `profile_mic_gain: [f32; 3]` (mặc định 1.0); `profile_gain` tiếp tục là âm lượng LAN của từng phiên (tương thích cấu hình cũ). `SharedDsp` cập nhật live `profile_mic_gain_bits`; mixer dùng `profile_mic_gain` cho nhánh Mic thay vì cố định 1.0.
+- Báo cáo lỗi Cloudflare gửi kèm `profile_mic_gain`. Test: `cargo test --lib` 27 pass, 0 fail, 2 ignored.
+
 ## v1.2.0 — 2026-12-27
 
 - **Nút "Báo lỗi"** trên header (cụm `[Chưa lưu] [Báo lỗi] [Khởi động lại] [Lưu]`, id `btn-report-error`): gửi nền lên worker Cloudflare dùng chung `https://lanstream-logs.bangachieu2.workers.dev/api/ingest` (role `tp-audio-router`, app_version, host, status + events), footer hiện `Đang gửi báo lỗi...` / `Đã gửi báo lỗi lên Cloudflare (HTTP 200).` / `Gửi báo lỗi thất bại: <lý do>`.
