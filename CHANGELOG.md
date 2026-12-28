@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.3.1 — 2026-12-28
+
+- Đổi bước chỉnh âm lượng **Mic / LAN** từ 10% xuống **5%** cho mịn hơn (dải vẫn 0–200%). Các thay đổi khác giữ nguyên như v1.3.0.
+
 ## v1.3.0 — 2026-12-28
 
 - **Chỉnh âm lượng Mic và LAN riêng cho từng phiên P1/P2/P3:** thay một ô gain chung bằng 2 dòng điều khiển rõ ràng: hàng **Mic** (chip bật/tắt Mic + nút − / % / +) và hàng **LAN** (chip bật/tắt LAN + nút − / % / +). Mỗi bước 10%, dải 0–200%, áp dụng trực tiếp vào mixer ngay khi bấm, lưu vào `config.json` khi bấm **Lưu**.

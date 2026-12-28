@@ -14,7 +14,7 @@ Bộ xử lý giọng nói (broadcast voice chain) + bộ định tuyến âm th
 ## Tính năng
 
 - **Mic & voice chain**: chọn thiết bị thu, quét lại, lọc ồn (Cân bằng / Bàn phím / Phòng yên / Ồn nền), tông giọng (Tự nhiên / Ấm / Sáng), noise gate (Tắt / Nhẹ / Vừa / Mạnh), nén giọng (Tắt / Nhẹ / Mạnh), **Chỉ giọng nói** (VAD, chống vỗ tay / kéo ghế), gain mic −12…+20 dB, độ nhạy VAD.
-- **3 phiên P1–P3**: trộn PCM 48 kHz stereo float32 từ mic đã xử lý + audio LANStream theo đúng slot; mỗi phiên bật/tắt **Mic**, **LAN** và chỉnh **âm lượng Mic / LAN riêng** (0–200%, bước 10%); đồng hồ đo Mic / LAN / Out; trạng thái kết nối; cổng localhost `port_base + slot`.
+- **3 phiên P1–P3**: trộn PCM 48 kHz stereo float32 từ mic đã xử lý + audio LANStream theo đúng slot; mỗi phiên bật/tắt **Mic**, **LAN** và chỉnh **âm lượng Mic / LAN riêng** (0–200%, bước 5%); đồng hồ đo Mic / LAN / Out; trạng thái kết nối; cổng localhost `port_base + slot`.
 - **Cập nhật trong ứng dụng**: tự kiểm tra bản mới ở nền sau khi khởi động; bấm `v1.0.0 · Kiểm tra cập nhật` ở footer để kiểm tra thủ công; khi có bản mới hiện nút **`Cập nhật lên vX`** → tải → xác minh → tự thay exe và khởi động lại.
 - **Giao diện**: GPUI Kit 1.1.0, dark, ít chữ; thay đổi được áp dụng trực tiếp, bấm **Lưu** để ghi cấu hình.
 

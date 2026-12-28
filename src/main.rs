@@ -1186,7 +1186,7 @@ impl RouterView {
                             .child(
                                 gain_step(format!("pmicvol-minus-{i}"), "−").on_click(cx.listener(move |this, _, _, cx| {
                                     this.cfg.profile_mic_gain[i] =
-                                        (this.cfg.profile_mic_gain[i] - 0.10).clamp(0.0, 2.0);
+                                        (this.cfg.profile_mic_gain[i] - 0.05).clamp(0.0, 2.0);
                                     this.apply_dsp();
                                     cx.notify();
                                 })),
@@ -1195,7 +1195,7 @@ impl RouterView {
                             .child(
                                 gain_step(format!("pmicvol-plus-{i}"), "+").on_click(cx.listener(move |this, _, _, cx| {
                                     this.cfg.profile_mic_gain[i] =
-                                        (this.cfg.profile_mic_gain[i] + 0.10).clamp(0.0, 2.0);
+                                        (this.cfg.profile_mic_gain[i] + 0.05).clamp(0.0, 2.0);
                                     this.apply_dsp();
                                     cx.notify();
                                 })),
@@ -1212,7 +1212,7 @@ impl RouterView {
                             .child(
                                 gain_step(format!("planvol-minus-{i}"), "−").on_click(cx.listener(move |this, _, _, cx| {
                                     this.cfg.profile_gain[i] =
-                                        (this.cfg.profile_gain[i] - 0.10).clamp(0.0, 2.0);
+                                        (this.cfg.profile_gain[i] - 0.05).clamp(0.0, 2.0);
                                     this.apply_dsp();
                                     cx.notify();
                                 })),
@@ -1221,7 +1221,7 @@ impl RouterView {
                             .child(
                                 gain_step(format!("planvol-plus-{i}"), "+").on_click(cx.listener(move |this, _, _, cx| {
                                     this.cfg.profile_gain[i] =
-                                        (this.cfg.profile_gain[i] + 0.10).clamp(0.0, 2.0);
+                                        (this.cfg.profile_gain[i] + 0.05).clamp(0.0, 2.0);
                                     this.apply_dsp();
                                     cx.notify();
                                 })),
