@@ -1,6 +1,6 @@
 [package]
 name = "tp-audio-router"
-version = "1.3.4"
+version = "1.3.5"
 edition = "2021"
 description = "TP Audio Router - self-contained mic processor (broadcast voice chain) and 3-profile audio router for tiktokTP + LANStream (replaces Voicemeeter/VB-Cable/TRUONGPHATDPI mic bridge)"
 license = "MIT"

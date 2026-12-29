@@ -518,7 +518,7 @@ fn publish_health(meters: Arc<SharedMeters>, stop: Arc<AtomicBool>, dsp: Arc<Sha
                       "underruns":p.underruns,"drops":p.dropped_frames,"frames":p.frames_sent})
                 });
                 let tmp=root.join(format!("router-{}.tmp",std::process::id()));
-                if std::fs::write(&tmp,serde_json::json!({"pid":std::process::id(),"slots":slots}).to_string()).is_ok() {
+                if std::fs::write(&tmp,serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"slots":slots}).to_string()).is_ok() {
                     let _=std::fs::rename(tmp,root.join("router.json"));
                 }
                 tick=0;peaks=[-90.0;3];mix=[-90.0;3];mic=-90.0;
