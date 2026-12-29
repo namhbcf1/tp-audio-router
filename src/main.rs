@@ -1434,20 +1434,89 @@ impl Drop for RouterView {
     }
 }
 
+fn open_instance_lock() -> Option<std::fs::File> {
+    let root = std::env::var_os("LOCALAPPDATA")?;
+    let dir = std::path::PathBuf::from(root).join("TPHealth");
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("router.lock"))
+        .ok()
+}
+
+fn version_tuple(raw: &str) -> (u32, u32, u32) {
+    let mut parts = raw.trim().split('.');
+    let mut next = || parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (next(), next(), next())
+}
+
+fn published_router_version() -> Option<String> {
+    let root = std::env::var_os("LOCALAPPDATA")?;
+    let raw = std::fs::read_to_string(
+        std::path::PathBuf::from(root).join("TPHealth").join("router.json"),
+    )
+    .ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")?.as_str().map(str::to_owned)
+}
+
 fn main() {
     native::hide_console();
-    // Only one mixer can publish the per-user port map.
-    let _instance = std::env::var_os("LOCALAPPDATA").and_then(|root| {
-        let dir = std::path::PathBuf::from(root).join("TPHealth");
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::File::options().create(true).write(true).truncate(false)
-            .open(dir.join("router.lock")).ok()
-    });
-    if let Some(file) = &_instance {
-        if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-            return;
+    // Only one mixer can own the PCM ports and publish the per-user port map.
+    // A newer Router replaces older instances (even pre-lock versions); a second
+    // launch of the same/newer version exits immediately.
+    let current_version = version_tuple(env!("CARGO_PKG_VERSION"));
+    let mut instance = open_instance_lock();
+    let mut have_lock = false;
+    if let Some(file) = &instance {
+        match file.try_lock() {
+            Ok(()) => have_lock = true,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let replace = published_router_version()
+                    .map(|v| version_tuple(&v) < current_version)
+                    .unwrap_or(true);
+                if replace {
+                    native::stop_other_instances();
+                    instance = None;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        if let Some(candidate) = open_instance_lock() {
+                            match candidate.try_lock() {
+                                Ok(()) => {
+                                    instance = Some(candidate);
+                                    have_lock = true;
+                                    break;
+                                }
+                                Err(std::fs::TryLockError::WouldBlock) => drop(candidate),
+                                Err(_) => {
+                                    instance = Some(candidate);
+                                    have_lock = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+            Err(_) => have_lock = true,
         }
     }
+    if !have_lock {
+        return;
+    }
+    // Old 1.3.2 instances do not take router.lock, so remove any that are still
+    // alive before binding the mixer ports and writing router.json.
+    let _replaced = native::stop_other_instances();
+    if _replaced > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let _instance = instance;
     let cfg = RouterConfig::load();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
