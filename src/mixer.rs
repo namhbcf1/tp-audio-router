@@ -61,7 +61,11 @@ pub struct SharedMeters {
     pub profiles: [ProfileMeterAtom; 3],
 }
 
+#[path = "delay.rs"]
+mod delay;
+
 pub struct ProfileMeterAtom {
+    video_reserve: AtomicU32,
     pub mic_db_bits: AtomicU32,
     pub lan_db_bits: AtomicU32,
     pub out_db_bits: AtomicU32,
@@ -75,6 +79,7 @@ pub struct ProfileMeterAtom {
 impl Default for ProfileMeterAtom {
     fn default() -> Self {
         Self {
+            video_reserve: AtomicU32::new(0),
             mic_db_bits: AtomicU32::new((-90.0f32).to_bits()),
             lan_db_bits: AtomicU32::new((-90.0f32).to_bits()),
             out_db_bits: AtomicU32::new((-90.0f32).to_bits()),
@@ -289,6 +294,7 @@ fn mixer_loop(
     let mut chain = VoiceChain::new(shared_dsp.params());
 
     let mut mic_buf = vec![0.0f32; FRAMES_PER_TICK * 2];
+    let mut delays = [delay::GameDelay::default(),delay::GameDelay::default(),delay::GameDelay::default()];
     let mut lan_buf = vec![0.0f32; FRAMES_PER_TICK * 2];
     let mut out_buf = vec![0.0f32; FRAMES_PER_TICK * 2];
     let mut next_tick = Instant::now();
@@ -340,6 +346,7 @@ fn mixer_loop(
             }
 
             let pl = &meters.profiles[i];
+            delays[i].process(&mut lan_buf,lan_active,pl.video_reserve.load(Ordering::Relaxed));
             if let Some(ref mut sink) = sinks[i] {
                 sink.poll_accept();
             }
@@ -511,7 +518,9 @@ fn publish_health(meters: Arc<SharedMeters>, stop: Arc<AtomicBool>, dsp: Arc<Sha
                 let actual=ports.lock().map(|p| *p).unwrap_or_default();
                 let slots=[0usize,1,2].map(|i|{
                     let p=&m.profiles[i];
-                    serde_json::json!({"preferredPort":base.saturating_add(i as u16+1),"port":actual[i],"game":peaks[i],"out":mix[i],"mic":mic,"active":p.lan_active,
+                    let reserve=delay::reserve(&root.join(format!("lan{}.json",i+1)));
+                    meters.profiles[i].video_reserve.store(reserve,Ordering::Relaxed);
+                    serde_json::json!({"videoReserveFrames":reserve,"preferredPort":base.saturating_add(i as u16+1),"port":actual[i],"game":peaks[i],"out":mix[i],"mic":mic,"active":p.lan_active,
                       "micOn":dsp.mic_share(i)&&dsp.profile_mic_gain(i)>0.0,
                       "enabled":dsp.lan_include(i)&&dsp.profile_gain(i)>0.0,"connected":p.client_connected,
                       "signal":last[i]!=0 && now.saturating_sub(last[i])<5000,
