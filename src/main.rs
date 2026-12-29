@@ -252,6 +252,10 @@ impl RouterView {
             }
             self.active_mic_name = st.device_name.clone();
         }
+        if let Some(mixer) = self.mixer.as_ref() {
+            if let Ok(ports)=mixer.bound_ports.lock(){ self.bound_ports=*ports; }
+            if let Ok(err)=mixer.bind_error.lock(){ self.bind_error=err.clone(); }
+        }
         if let Some(m) = self.meters.as_ref() {
             self.snapshot = m.snapshot();
         }

@@ -64,6 +64,8 @@ pub struct LanAudioSlot {
     base: *mut u8,
     cursor: u64,
     primed: bool,
+    extra_blocks: u64,
+    steady: u32,
     last_lr: [f32; 2],
     /// last output frames (stereo) for metering
     pub last_peak: f32,
@@ -123,6 +125,7 @@ impl LanAudioSlot {
             base,
             cursor: 0,
             primed: false,
+            extra_blocks: 0, steady: 0,
             last_lr: [0.0, 0.0],
             last_peak: 0.0,
             last_active: false,
@@ -163,6 +166,7 @@ impl LanAudioSlot {
         self.cursor = 0;
         self.underruns = 0;
         self.resyncs = 0;
+        self.extra_blocks = 0; self.steady = 0;
     }
 
     /// Read exactly `out_stereo.len() / 2` frames (stereo, 48 kHz) with cushion priming and fade
@@ -190,10 +194,11 @@ impl LanAudioSlot {
             self.last_peak = 0.0;
             return false;
         }
-        // Prime ~20 ms cushion behind the writer to avoid drops.
-        let target_cushion = (frames as u64 + 960).min(AUDIO_RING_FRAMES as u64 / 2);
-        let prime_threshold = (frames as u64 + 720).min(AUDIO_RING_FRAMES as u64 / 2);
-        let max_lag = (frames as u64 * 3 + 2_400).clamp(target_cushion + 480, AUDIO_RING_FRAMES as u64 - 960);
+        // Add 10 ms per underrun (at most 40 ms extra); unwind after stable playback.
+        let extra = self.extra_blocks * 480;
+        let target_cushion = (frames as u64 + 960 + extra).min(AUDIO_RING_FRAMES as u64 / 2);
+        let prime_threshold = (frames as u64 + 720 + extra).min(AUDIO_RING_FRAMES as u64 / 2);
+        let max_lag = (frames as u64 * 3 + 2_400 + extra).clamp(target_cushion + 480, AUDIO_RING_FRAMES as u64 - 960);
         if self.cursor == 0 || self.cursor > write_pos || write_pos.saturating_sub(self.cursor) > max_lag {
             if self.cursor != 0 && write_pos.saturating_sub(self.cursor) > max_lag {
                 self.resyncs += 1;
@@ -215,6 +220,11 @@ impl LanAudioSlot {
         if avail >= frames {
             self.copy_ring(self.cursor, &mut out_stereo[..frames * 2], frames);
             self.cursor += frames as u64;
+            self.steady = self.steady.saturating_add(1);
+            if self.extra_blocks>0 && self.steady>=1500 {
+                self.extra_blocks-=1;
+                self.steady=0;
+            }
             let li = (frames - 1) * 2;
             self.last_lr = [out_stereo[li], out_stereo[li + 1]];
             self.compute_peak(out_stereo, frames);
@@ -228,6 +238,8 @@ impl LanAudioSlot {
             self.fade_fill_tail(out_stereo, avail * 2);
             self.cursor += avail as u64;
             self.underruns += 1;
+            self.extra_blocks = (self.extra_blocks + 1).min(4);
+            self.steady=0;
             self.primed = false;
             self.compute_peak(out_stereo, frames);
             true

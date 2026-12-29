@@ -226,6 +226,7 @@ impl MixerHandle {
         let bind_error = Arc::new(Mutex::new(None));
         let cfg = config.clone();
         let meters2 = Arc::clone(&meters);
+        publish_health(meters.clone(), stop.clone(), shared_dsp.clone());
         let stop2 = Arc::clone(&stop);
         let ports2 = Arc::clone(&bound_ports);
         let berr2 = Arc::clone(&bind_error);
@@ -305,7 +306,19 @@ fn mixer_loop(
         SharedMeters::set_db(&meters.mic_db_bits, mic_db);
 
         for i in 0..3 {
-            // Drain this slot's LANStream audio.
+            // Retry missing shared memory and ports without restarting the healthy slots.
+            if tick_count % 250 == 0 {
+                if slots[i].is_none() { slots[i]=LanAudioSlot::open((i+1) as u8).ok(); }
+                if sinks[i].is_none() {
+                    if let Ok(s)=SlotSink::bind(cfg.port_base.saturating_add(i as u16+1)) {
+                        if let Ok(mut b)=bound_ports.lock(){ b[i]=s.bound_port; }
+                        sinks[i]=Some(s);
+                        if sinks.iter().all(Option::is_some) {
+                            if let Ok(mut err)=bind_error.lock(){ *err=None; }
+                        }
+                    }
+                }
+            }
             let lan_peak;
             let lan_active;
             if let Some(ref mut slot) = slots[i] {
@@ -313,6 +326,7 @@ fn mixer_loop(
                     slot.pin_mute();
                 }
                 lan_active = slot.read(&mut lan_buf);
+                meters.profiles[i].underruns.store(slot.underruns,Ordering::Relaxed);
                 lan_peak = buf_peak(&lan_buf);
             } else {
                 lan_buf.fill(0.0);
@@ -465,4 +479,45 @@ mod tests {
         assert_eq!(failed, 0);
         assert!(!sink.has_clients());
     }
+}
+
+// Read atomics off the realtime thread. Publish only levels, never samples.
+fn publish_health(meters: Arc<SharedMeters>, stop: Arc<AtomicBool>, dsp: Arc<SharedDsp>) {
+    let Some(root)=std::env::var_os("LOCALAPPDATA") else {return};
+    let root=std::path::PathBuf::from(root).join("TPHealth");
+    let _=std::fs::create_dir_all(&root);
+    let _=std::thread::Builder::new().name("router-health".into()).spawn(move || {
+        let mut last=[0u64;3];
+        let mut peaks=[-90f32;3];
+        let mut mix=[-90f32;3];
+        let mut mic=-90f32;
+        let mut tick=0;
+        while !stop.load(Ordering::Acquire) {
+            let m=meters.snapshot();
+            let now=crate::shm::now_tick_ms();
+            mic=mic.max(m.mic_db);
+            for (i,p) in m.profiles.iter().enumerate(){
+                peaks[i]=peaks[i].max(p.lan_db);
+                mix[i]=mix[i].max(p.out_db);
+                if p.lan_db > -68.0 {last[i]=now;}
+            }
+            tick+=1;
+            if tick>=20 {
+                let slots=[0usize,1,2].map(|i|{
+                    let p=&m.profiles[i];
+                    serde_json::json!({"game":peaks[i],"out":mix[i],"mic":mic,"active":p.lan_active,
+                      "micOn":dsp.mic_share(i)&&dsp.profile_mic_gain(i)>0.0,
+                      "enabled":dsp.lan_include(i)&&dsp.profile_gain(i)>0.0,"connected":p.client_connected,
+                      "signal":last[i]!=0 && now.saturating_sub(last[i])<5000,
+                      "underruns":p.underruns,"drops":p.dropped_frames,"frames":p.frames_sent})
+                });
+                let tmp=root.join(format!("router-{}.tmp",std::process::id()));
+                if std::fs::write(&tmp,serde_json::json!({"slots":slots}).to_string()).is_ok() {
+                    let _=std::fs::rename(tmp,root.join("router.json"));
+                }
+                tick=0;peaks=[-90.0;3];mix=[-90.0;3];mic=-90.0;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
 }

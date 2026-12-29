@@ -147,7 +147,7 @@ pub fn list_input_devices() -> Vec<String> {
     names
 }
 
-fn pick_device(preferred: &str) -> (Device, String) {
+fn pick_device(preferred: &str) -> Option<(Device, String)> {
     let host = cpal::default_host();
     let pref = preferred.trim().to_lowercase();
     let mut default_name = String::new();
@@ -175,7 +175,7 @@ fn pick_device(preferred: &str) -> (Device, String) {
                 }
             }
             if let Some((d, n)) = exact.or(partial) {
-                return (d, n);
+                return Some((d, n));
             }
         }
     }
@@ -185,17 +185,17 @@ fn pick_device(preferred: &str) -> (Device, String) {
         } else {
             default_name
         };
-        return (d, n);
+        return Some((d, n));
     }
     // Last resort: first input device available.
     if let Ok(mut devs) = host.input_devices() {
         if let Some(d) = devs.next() {
             let n = d.name().unwrap_or_else(|_| "Input".to_owned());
-            return (d, n);
+            return Some((d, n));
         }
     }
-    // No device: return a dummy attempt via default (will fail later).
-    (host.default_input_device().expect("no input device"), String::new())
+    None
+
 }
 
 fn build_stream(device: &Device, ring: Arc<MicRing>, err_flag: Arc<Mutex<Option<String>>>) -> Result<(Stream, String), String> {
@@ -474,8 +474,8 @@ fn mic_engine_loop(preferred: String, ring: Arc<MicRing>, status: Arc<Mutex<MicS
             last_retry = Instant::now();
             current_stream = None;
             let (device, name) = match std::panic::catch_unwind(|| pick_device(&preferred)) {
-                Ok(v) => v,
-                Err(_) => {
+                Ok(Some(v)) => v,
+                Ok(None) | Err(_) => {
                     last_error = Some("Không tìm thấy thiết bị thu nào".to_owned());
                     let mut st = status.lock().unwrap();
                     st.running = false;
