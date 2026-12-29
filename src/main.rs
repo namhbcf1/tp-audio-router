@@ -1436,6 +1436,18 @@ impl Drop for RouterView {
 
 fn main() {
     native::hide_console();
+    // Only one mixer can publish the per-user port map.
+    let _instance = std::env::var_os("LOCALAPPDATA").and_then(|root| {
+        let dir = std::path::PathBuf::from(root).join("TPHealth");
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::File::options().create(true).write(true).truncate(false)
+            .open(dir.join("router.lock")).ok()
+    });
+    if let Some(file) = &_instance {
+        if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            return;
+        }
+    }
     let cfg = RouterConfig::load();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);

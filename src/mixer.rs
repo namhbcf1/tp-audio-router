@@ -140,6 +140,11 @@ const MAX_CLIENTS_PER_SLOT: usize = 8;
 impl SlotSink {
     fn bind(port: u16) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port))
+            .or_else(|err| match err.kind() {
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied if port != 0 =>
+                    TcpListener::bind(("127.0.0.1", 0)),
+                _ => Err(err),
+            })
             .map_err(|e| format!("Không bind được cổng PCM {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
@@ -226,7 +231,7 @@ impl MixerHandle {
         let bind_error = Arc::new(Mutex::new(None));
         let cfg = config.clone();
         let meters2 = Arc::clone(&meters);
-        publish_health(meters.clone(), stop.clone(), shared_dsp.clone());
+        publish_health(meters.clone(), stop.clone(), shared_dsp.clone(), bound_ports.clone(), cfg.port_base);
         let stop2 = Arc::clone(&stop);
         let ports2 = Arc::clone(&bound_ports);
         let berr2 = Arc::clone(&bind_error);
@@ -482,7 +487,7 @@ mod tests {
 }
 
 // Read atomics off the realtime thread. Publish only levels, never samples.
-fn publish_health(meters: Arc<SharedMeters>, stop: Arc<AtomicBool>, dsp: Arc<SharedDsp>) {
+fn publish_health(meters: Arc<SharedMeters>, stop: Arc<AtomicBool>, dsp: Arc<SharedDsp>, ports: Arc<Mutex<[u16; 3]>>, base: u16) {
     let Some(root)=std::env::var_os("LOCALAPPDATA") else {return};
     let root=std::path::PathBuf::from(root).join("TPHealth");
     let _=std::fs::create_dir_all(&root);
@@ -503,16 +508,17 @@ fn publish_health(meters: Arc<SharedMeters>, stop: Arc<AtomicBool>, dsp: Arc<Sha
             }
             tick+=1;
             if tick>=20 {
+                let actual=ports.lock().map(|p| *p).unwrap_or_default();
                 let slots=[0usize,1,2].map(|i|{
                     let p=&m.profiles[i];
-                    serde_json::json!({"game":peaks[i],"out":mix[i],"mic":mic,"active":p.lan_active,
+                    serde_json::json!({"preferredPort":base.saturating_add(i as u16+1),"port":actual[i],"game":peaks[i],"out":mix[i],"mic":mic,"active":p.lan_active,
                       "micOn":dsp.mic_share(i)&&dsp.profile_mic_gain(i)>0.0,
                       "enabled":dsp.lan_include(i)&&dsp.profile_gain(i)>0.0,"connected":p.client_connected,
                       "signal":last[i]!=0 && now.saturating_sub(last[i])<5000,
                       "underruns":p.underruns,"drops":p.dropped_frames,"frames":p.frames_sent})
                 });
                 let tmp=root.join(format!("router-{}.tmp",std::process::id()));
-                if std::fs::write(&tmp,serde_json::json!({"slots":slots}).to_string()).is_ok() {
+                if std::fs::write(&tmp,serde_json::json!({"pid":std::process::id(),"slots":slots}).to_string()).is_ok() {
                     let _=std::fs::rename(tmp,root.join("router.json"));
                 }
                 tick=0;peaks=[-90.0;3];mix=[-90.0;3];mic=-90.0;
